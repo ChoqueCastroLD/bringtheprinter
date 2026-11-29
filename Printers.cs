@@ -1,9 +1,11 @@
-﻿using System.Collections;
+using System.Collections;
 using Bolt;
 using HarmonyLib;
 using RedLoader;
+using RedLoader.Utils;
 using Sons.Crafting.Structures;
 using Sons.Electricity;
+using Sons.Input;
 using Sons.Items.Core;
 using Sons.Weapon;
 using SonsSdk;
@@ -73,6 +75,8 @@ public static class Printers
         public Resin3dPrinterLaptop Laptop;
         public Placed Placed;
         public bool? On, Held;
+        public bool Jammed;
+        public List<Built> Linked = new();
         public Component Device => Printer ? Printer : Laptop;
         public bool IsPrinter => Placed.Recipe == Blueprint.PrinterRecipeId;
         public bool Powered => Power._hasPower && !Power._isOverloaded;
@@ -81,40 +85,99 @@ public static class Printers
 
     public class Sync : Packets.NetEvent
     {
-        public override string Id => "BringThePrinter_Stations";
+        // Stations are identified by the printer position: on clients the bunker printers are network copies that
+        // all share one SerializedName, so their list order does not match the server's.
+        public override string Id => "BringThePrinter_Stations2";
 
-        public void Request(int station, bool laptop)
+        // kind: 0 = send me the state, 1 = break printer, 2 = take laptop
+        public void Request(Vector3 printer, int kind)
         {
-            var p = NewPacket(8, GlobalTargets.OnlyServer);
-            p.Packet.WriteInt(station);
-            p.Packet.WriteBool(laptop);
+            var p = NewPacket(16, GlobalTargets.OnlyServer);
+            WriteVector(p.Packet, printer);
+            p.Packet.WriteInt(kind);
             Send(p);
         }
 
-        public void Broadcast(int mask)
+        public void Broadcast(List<(Vector3 Printer, bool PrinterOn, bool LaptopOn)> state)
         {
-            var p = NewPacket(4, GlobalTargets.Everyone);
-            p.Packet.WriteInt(mask);
+            var p = NewPacket(4 + state.Count * 20, GlobalTargets.Everyone);
+            p.Packet.WriteInt(state.Count);
+            foreach (var s in state)
+            {
+                WriteVector(p.Packet, s.Printer);
+                p.Packet.WriteBool(s.PrinterOn);
+                p.Packet.WriteBool(s.LaptopOn);
+            }
+            Send(p);
+        }
+
+        static void WriteVector(UdpPacket p, Vector3 v)
+        {
+            p.WriteFloat(v.x);
+            p.WriteFloat(v.y);
+            p.WriteFloat(v.z);
+        }
+
+        static Vector3 ReadVector(UdpPacket p) => new(p.ReadFloat(), p.ReadFloat(), p.ReadFloat());
+
+        public override void Read(UdpPacket packet, BoltConnection fromConnection)
+        {
+            if (BoltNetwork.isServer)
+            {
+                var at = ReadVector(packet);
+                Requested(at, packet.ReadInt());
+                return;
+            }
+            var n = packet.ReadInt();
+            var state = new List<(Vector3, bool, bool)>();
+            for (var i = 0; i < n; i++) state.Add((ReadVector(packet), packet.ReadBool(), packet.ReadBool()));
+            Apply(state);
+        }
+    }
+
+    public class Switch : Packets.NetEvent
+    {
+        public override string Id => "BringThePrinter_Switch";
+
+        public void Request(Vector3 laptop)
+        {
+            var p = NewPacket(12, GlobalTargets.OnlyServer);
+            p.Packet.WriteFloat(laptop.x);
+            p.Packet.WriteFloat(laptop.y);
+            p.Packet.WriteFloat(laptop.z);
             Send(p);
         }
 
         public override void Read(UdpPacket packet, BoltConnection fromConnection)
         {
-            if (BoltNetwork.isServer) Requested(packet.ReadInt(), packet.ReadBool());
-            else Apply(packet.ReadInt());
+            var at = new Vector3(packet.ReadFloat(), packet.ReadFloat(), packet.ReadFloat());
+            var laptop = Rebuilt.FirstOrDefault(b => b.Laptop && Vector3.Distance(b.Laptop.transform.position, at) < 0.1f);
+            if (BoltNetwork.isServer && laptop != null) Cycle(laptop, false);
         }
     }
 
     public static Sync Net { get; } = new();
+    public static Switch Switcher { get; } = new();
     public static Data State { get; private set; } = new();
     public static List<Station> Stations { get; } = new();
     public static List<Built> Rebuilt { get; } = new();
     public static List<(int Id, GameObject Go)> Drops { get; } = new();
     static readonly List<UnityEngine.Events.UnityEventBase> Pinned = new();
+    static readonly Dictionary<IntPtr, List<Component>> Hidden = new();
     static Station _template;
     static GameObject _printerPrefab, _laptopPrefab;
     static Transform _holder;
     static float _nextTick, _nextScan;
+    // Printers and laptops seen by the Start/Attached hooks. Scanning the scene instead costs ~150 ms with the game's
+    // ~2M objects, so it only happens once, in Activate.
+    static readonly List<Resin3dPrinter> KnownPrinters = new();
+    static readonly List<Resin3dPrinterLaptop> KnownLaptops = new();
+    static bool _dirty, _near;
+    static string _sent;
+    static bool _models;
+    static List<(Vector3 Printer, bool PrinterOn, bool LaptopOn)> _remote;
+    static Component _grabbed;
+    static Built _shown;
 
     public static Transform Holder
     {
@@ -133,7 +196,14 @@ public static class Printers
         Stations.Clear();
         Rebuilt.Clear();
         Drops.Clear();
+        Hidden.Clear();
+        KnownPrinters.Clear();
+        KnownLaptops.Clear();
         _template = null;
+        _sent = null;
+        _remote = null;
+        _models = false;
+        _spawned = false;
     }
 
     public static Data Save()
@@ -177,23 +247,85 @@ public static class Printers
     public static void Activate()
     {
         if (_template != null) return;
-        var bunker = Resources.FindObjectsOfTypeAll<Resin3dPrinter>()
-            .Where(p => p.gameObject.scene.IsValid() && p._connectedLaptop && p.SerializedName.StartsWith("Resin3dPrinter_"))
-            .OrderBy(p => p.SerializedName)
-            .Select(p => new Station { Printer = p, Laptop = p._connectedLaptop }).ToList();
-        if (bunker.Count == 0) return;
+        Remember(Resources.FindObjectsOfTypeAll<Resin3dPrinter>().Where(p => p && p.gameObject.scene.IsValid()));
+        var bunker = Bunker();
+        // A joining client gets built printers and blueprints from the host while it is still loading, before the bunkers
+        // exist. Bolt drops the connection if our prefabs aren't registered by then, so build them from the game's own
+        // printer prefabs. RefreshStations picks up the bunker stations once they load.
+        var template = bunker.Count > 0 ? bunker[0] : BoltNetwork.isClient ? PrefabTemplate() : null;
+        if (template == null) return;
 
         Stations.Clear();
         Stations.AddRange(bunker);
-        _template = bunker[0];
+        _template = template;
         _printerPrefab ??= Device(_template.Printer, PrinterDevice, BoltFactories.Resin3dPrinterState);
         _laptopPrefab ??= Device(_template.Laptop, LaptopDevice, BoltFactories.Resin3dPrinterLaptopState);
-        RegisterItem(PartsId, PartsPickup, "3D Printer Parts", "Parts of a broken 3D printer. Rebuild it from the blueprint book and power it with a solar panel.", _template.Printer.transform, 0.5f, Texture("PrinterIcon"));
-        RegisterItem(LaptopId, LaptopPickup, "Printer Laptop", "The laptop that runs a 3D printer. Place it from the blueprint book and wire it to a powered printer.", _template.Laptop.transform, 1f, Texture("LaptopIcon"));
+        RegisterItems();
+        Pickup(PartsId, PartsPickup, _template.Printer.transform, 0.5f);
+        Pickup(LaptopId, LaptopPickup, _template.Laptop.transform, 1f);
         Blueprint.Register(_printerPrefab.transform, _laptopPrefab.transform);
         foreach (var s in Stations) Setup(s);
         RLog.Msg("Bring the Printer blueprints registered");
     }
+
+    static void Remember(IEnumerable<Resin3dPrinter> printers)
+    {
+        foreach (var p in printers)
+            if (KnownPrinters.All(k => k.Pointer != p.Pointer)) KnownPrinters.Add(p);
+    }
+
+    static void Seen(Resin3dPrinter printer)
+    {
+        if (!printer || !printer.gameObject.scene.IsValid()) return;
+        Remember(new[] { printer });
+        _dirty = true;
+    }
+
+    static void Seen(Resin3dPrinterLaptop laptop)
+    {
+        if (!laptop || !laptop.gameObject.scene.IsValid()) return;
+        if (KnownLaptops.All(k => k.Pointer != laptop.Pointer)) KnownLaptops.Add(laptop);
+        _dirty = true;
+    }
+
+    static List<Station> Bunker() => KnownPrinters
+        .Where(p => p && p.gameObject.scene.IsValid() && p._connectedLaptop && p.SerializedName.StartsWith("Resin3dPrinter_"))
+        .Select(p => new Station { Printer = p, Laptop = p._connectedLaptop }).ToList();
+
+    // The networked printer and laptop prefabs the bunker ones are spawned from.
+    static Station PrefabTemplate()
+    {
+        var printer = Resources.FindObjectsOfTypeAll<Resin3dPrinter>().FirstOrDefault(p => p && !p.gameObject.scene.IsValid() && p.GetComponent<BoltEntity>());
+        var laptop = Resources.FindObjectsOfTypeAll<Resin3dPrinterLaptop>().FirstOrDefault(l => l && !l.gameObject.scene.IsValid() && l.GetComponent<BoltEntity>());
+        if (!printer || !laptop) RLog.Warning("[BringThePrinter] printer prefabs not loaded yet");
+        return printer && laptop ? new Station { Printer = printer, Laptop = laptop } : null;
+    }
+
+    // Clients get the bunker printers as network copies, maybe after Activate: pick up new ones, drop destroyed ones.
+    static void RefreshStations()
+    {
+        var gone = Stations.RemoveAll(s => !s.Printer || !s.Laptop);
+        if (!_dirty)
+        {
+            if (gone > 0) _sent = null;
+            return;
+        }
+        _dirty = false;
+        KnownPrinters.RemoveAll(p => !p);
+        KnownLaptops.RemoveAll(l => !l);
+        var added = 0;
+        foreach (var s in Bunker().Where(b => Stations.All(s => s.Printer.Pointer != b.Printer.Pointer)))
+        {
+            Stations.Add(s);
+            Setup(s);
+            added++;
+        }
+        if (added > 0 && _remote != null) Apply(_remote);
+        if (gone + added > 0) _sent = null;
+    }
+
+    static Station StationAt(Vector3 printer) => Stations.Where(s => s.Printer && s.Laptop)
+        .OrderBy(s => Vector3.Distance(s.Printer.transform.position, printer)).FirstOrDefault(s => Vector3.Distance(s.Printer.transform.position, printer) < 1f);
 
     public static void Init()
     {
@@ -204,10 +336,21 @@ public static class Printers
             return;
         }
 
-        AddInventoryModel(PartsId, _template.Printer.transform, 0.25f, PartsSlot);
-        AddInventoryModel(LaptopId, _template.Laptop.transform, 0.5f, LaptopSlot);
+        if (BoltNetwork.isClient) Net.Request(Vector3.zero, 0);
+        else if (!_spawned) SpawnAll(); // Load may have done it already
+        Models();
+    }
+
+    // On clients the bunker printers found by Activate can be destroyed and replaced by network copies: use a live one.
+    static void Models()
+    {
+        if (_models) return;
+        var source = Stations.FirstOrDefault(s => s.Printer && s.Laptop) ?? Bunker().FirstOrDefault();
+        if (source == null) return;
+        AddInventoryModel(PartsId, source.Printer.transform, 0.25f, PartsSlot);
+        AddInventoryModel(LaptopId, source.Laptop.transform, 0.5f, LaptopSlot);
         ItemTools.GetInventoryLayoutItemGroup(LaptopId).transform.localRotation = Quaternion.Euler(0, 180, 0);
-        if (!BoltNetwork.isClient) SpawnAll();
+        _models = true;
     }
 
     static Texture2D Texture(string name)
@@ -232,24 +375,32 @@ public static class Printers
 
     static GameObject Device(Component source, int id, string serializer)
     {
-        var t = Clone(source.transform);
-        t.SetParent(Holder, false);
+        var t = Object.Instantiate(source.gameObject, Holder).transform;
         t.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
         t.gameObject.SetActive(true);
         Network(t.gameObject, id, serializer);
         return t.gameObject;
     }
 
-    static void RegisterItem(int id, int entity, string name, string description, Transform source, float scale, Texture2D icon)
+    public static void RegisterItems()
     {
-        if (!ItemTools.IsItemRegistered(id))
-        {
-            var ui = ItemTools.CreateAndRegisterItem(id, name, 10, icon, description)._uiData;
-            ui._outlineIcon = icon;
-            ui._titlePlural = name;
-            var data = ItemDatabaseManager.ItemById(id);
-            data._type &= ~Sons.Items.Core.Types.CraftingMaterial;
-        }
+        RegisterItem(PartsId, "3D Printer Parts", "Parts of a broken 3D printer. Rebuild it from the blueprint book and power it with a solar panel.", "PrinterIcon");
+        RegisterItem(LaptopId, "Printer Laptop", "The laptop that runs a 3D printer. Place it from the blueprint book and wire it to a powered printer.", "LaptopIcon");
+    }
+
+    static void RegisterItem(int id, string name, string description, string iconName)
+    {
+        if (!ItemDatabaseManager._instance || ItemTools.IsItemRegistered(id)) return;
+        var icon = Texture(iconName);
+        var data = ItemTools.CreateAndRegisterItem(id, name, 10, icon, description);
+        data._uiData._outlineIcon = icon;
+        data._uiData._titlePlural = name;
+        data._type &= ~Sons.Items.Core.Types.CraftingMaterial;
+    }
+
+    static void Pickup(int id, int entity, Transform source, float scale)
+    {
+        var name = ItemDatabaseManager.ItemById(id)._name;
         LocalizationTools.ItemsTable.AddEntry($"I_{id}_PLURAL", name);
         var pickup = ItemTools.GetPickupPrefab(id);
         if (pickup && pickup.name == name + "Pickup") return;
@@ -317,16 +468,6 @@ public static class Printers
         return bounds;
     }
 
-    public static Transform Clone(Transform source)
-    {
-        var go = source.gameObject;
-        var active = go.activeSelf;
-        go.SetActive(false);
-        var clone = Object.Instantiate(go);
-        go.SetActive(active);
-        return clone.transform;
-    }
-
     static GameObject Spawn(GameObject prefab, Vector3 position, Quaternion rotation)
     {
         var go = BoltNetwork.isRunning ? BoltNetwork.Instantiate(prefab, position, rotation).gameObject : Object.Instantiate(prefab, position, rotation);
@@ -381,6 +522,7 @@ public static class Printers
 
     static void Hit(bool printer, Collider collider)
     {
+        if (!LocalPlayer.MainCamTr) return;
         var eye = LocalPlayer.MainCamTr.position;
         var point = collider.ClosestPoint(eye);
         Sound(printer ? "PrinterHit" : "LaptopHit", point);
@@ -389,8 +531,11 @@ public static class Printers
         ImpactEffectManager.SpawnSurfaceImpactObject(ImpactEffectManager.ParticleType.Sparks, point, Quaternion.LookRotation(eye - point), Vector3.zero, false);
     }
 
+    static bool _spawned;
+
     static void SpawnAll()
     {
+        _spawned = true;
         foreach (var d in Drops.Where(d => d.Go)) Destroy(d.Go);
         Drops.Clear();
         foreach (var d in State.Drops) SpawnPickup(d.Id, new Vector3(d.X, d.Y, d.Z));
@@ -423,8 +568,10 @@ public static class Printers
             State.Printers.Add(built.Placed);
         }
         structure._device.ToggleState(true);
+        foreach (var l in structure.GetComponentsInChildren<ElectricLight>(true).Where(l => l._materialPropertyBlock == null)) l._materialPropertyBlock = new MaterialPropertyBlock();
         Rebuilt.Add(built);
         if (!BoltNetwork.isClient) Attach(built, Spawn(built.IsPrinter ? _printerPrefab : _laptopPrefab, t.position, t.rotation));
+        if (LoaderEnvironment.IsDedicatedServer) Idle();
     }
 
     static void Attach(Built b, GameObject device)
@@ -445,8 +592,8 @@ public static class Printers
 
     static void Adopt()
     {
-        var free = Object.FindObjectsOfType<Resin3dPrinter>().Select(p => p.gameObject)
-            .Concat(Object.FindObjectsOfType<Resin3dPrinterLaptop>().Select(l => l.gameObject)).ToList();
+        var free = KnownPrinters.Where(p => p).Select(p => p.gameObject)
+            .Concat(KnownLaptops.Where(l => l).Select(l => l.gameObject)).ToList();
         foreach (var b in Rebuilt.Where(b => !b.Device))
         {
             var go = free.FirstOrDefault(g => (g.GetComponent<Resin3dPrinter>() != null) == b.IsPrinter && Vector3.Distance(g.transform.position, b.Structure.transform.position) < 0.1f);
@@ -473,7 +620,7 @@ public static class Printers
         if (BoltNetwork.isClient)
         {
             Node(laptop ? s.Laptop : s.Printer).RepairBreak();
-            Net.Request(Stations.IndexOf(s), laptop);
+            Net.Request(s.Printer.transform.position, laptop ? 2 : 1);
             return;
         }
         if (laptop) DropLaptop(s);
@@ -481,9 +628,15 @@ public static class Printers
         Broadcast();
     }
 
-    static void Requested(int station, bool laptop)
+    static void Requested(Vector3 printer, int kind)
     {
-        if (station >= 0 && station < Stations.Count) Broken(Stations[station], laptop);
+        if (kind == 0)
+        {
+            _sent = null;
+            return;
+        }
+        var s = StationAt(printer);
+        if (s != null) Broken(s, kind == 2);
     }
 
     static void Break(Station s)
@@ -505,6 +658,8 @@ public static class Printers
         SpawnPickup(LaptopId, s.Laptop.transform.position + Vector3.up * 0.3f);
     }
 
+    // Bunker printers and laptops are Bolt entities with _detachOnDisable: SetActive(false) detaches them from the
+    // network for good (desync, errors, players unable to join). Hide them instead and keep the GameObject active.
     static void Show(Component device, bool on)
     {
         if (Active(device) == on) return;
@@ -514,50 +669,127 @@ public static class Printers
             Exit(device);
             Sound(device, "Break", device.transform.position);
         }
-        device.gameObject.SetActive(on);
+        var go = device.gameObject;
+        foreach (var r in go.GetComponentsInChildren<Renderer>(true)) r.forceRenderingOff = !on;
+        if (on)
+        {
+            if (Hidden.Remove(go.Pointer, out var off))
+                foreach (var b in off.Where(b => b)) Enable(b, true);
+            return;
+        }
+        var list = new List<Component>();
+        foreach (var c in go.GetComponentsInChildren<Collider>(true).Where(c => c.enabled)) list.Add(c);
+        foreach (var c in go.GetComponentsInChildren<Canvas>(true).Where(c => c.enabled)) list.Add(c);
+        foreach (var l in go.GetComponentsInChildren<Light>(true).Where(l => l.enabled)) list.Add(l);
+        foreach (var c in list) Enable(c, false);
+        Hidden[go.Pointer] = list;
+    }
+
+    static void Enable(Component c, bool on)
+    {
+        if (c.TryCast<Collider>() is { } col) col.enabled = on;
+        else if (c.TryCast<Behaviour>() is { } b) b.enabled = on;
     }
 
     static void Broadcast()
     {
         if (!BoltNetwork.isServer) return;
-        var mask = 0;
-        for (var i = 0; i < Stations.Count; i++)
-            mask |= (Active(Stations[i].Printer) ? 1 : 0) << i * 2 | (Active(Stations[i].Laptop) ? 2 : 0) << i * 2;
-        Net.Broadcast(mask);
+        var state = Stations.Where(s => s.Printer && s.Laptop).Select(s => (s.Printer.transform.position, Active(s.Printer), Active(s.Laptop))).ToList();
+        var key = string.Join(";", state.Select(s => $"{s.Item1}{s.Item2}{s.Item3}"));
+        if (key == _sent) return;
+        _sent = key;
+        Net.Broadcast(state);
     }
 
-    static void Apply(int mask)
+    static void Apply(List<(Vector3 Printer, bool PrinterOn, bool LaptopOn)> state)
     {
-        for (var i = 0; i < Stations.Count; i++)
+        _remote = state;
+        foreach (var (at, printerOn, laptopOn) in state)
         {
-            Show(Stations[i].Printer, (mask >> i * 2 & 1) != 0);
-            Show(Stations[i].Laptop, (mask >> i * 2 & 2) != 0);
+            var s = StationAt(at);
+            if (s == null) continue;
+            Show(s.Printer, printerOn);
+            Show(s.Laptop, laptopOn);
         }
     }
 
-    static bool Active(Component c) => c.gameObject.activeSelf;
+    static bool Active(Component c) => c.gameObject.activeSelf && !Hidden.ContainsKey(c.gameObject.Pointer);
 
-    static float Distance(Component c) => Vector3.Distance(c.transform.position, LocalPlayer.Transform.position);
+    // Nearest player, so a bunker printer never respawns next to a client who just broke it.
+    static float Distance(Component c)
+    {
+        var d = LocalPlayer.Transform ? Vector3.Distance(c.transform.position, LocalPlayer.Transform.position) : float.MaxValue;
+        if (BoltNetwork.isRunning && PlayerTracker.Instance)
+            foreach (var p in PlayerTracker.Instance.AllPlayers)
+                if (p) d = Mathf.Min(d, Vector3.Distance(c.transform.position, p.transform.position));
+        return d;
+    }
 
     public static void Tick()
     {
-        if (_template == null || !LocalPlayer.IsInWorld || Time.time < _nextTick) return;
+        if (_template == null || !LocalPlayer.Transform && !LoaderEnvironment.IsDedicatedServer) return;
+        Update();
+        if (LocalPlayer.Transform && LocalPlayer.IsInWorld && (_near || _grabbed || _shown != null)) Focus();
+    }
+
+    static void Update()
+    {
+        if (Time.time < _nextTick) return;
         _nextTick = Time.time + 0.25f;
         Prune();
+        _near = Near();
         if (BoltNetwork.isClient && Rebuilt.Any(b => !b.Device)) Adopt();
         foreach (var b in Rebuilt) Power(b, b.Powered);
-        foreach (var printer in Rebuilt.Where(b => b.Printer))
-            Link(printer, printer.On == true ? Rebuilt.FirstOrDefault(l => l.Laptop && l.On == true && (!l.Laptop._connectedPrinter || l.Laptop._connectedPrinter == printer.Printer) && Wired(l.Wire, printer.Wire)) : null);
-        foreach (var laptop in Rebuilt.Where(b => b.Laptop && !b.Laptop._connectedPrinter)) laptop.Laptop._connectedPrinter = null;
+        if (LoaderEnvironment.IsDedicatedServer) Idle();
 
-        if (Time.time < _nextScan || BoltNetwork.isClient) return;
+        if (Time.time < _nextScan) return;
         _nextScan = Time.time + 1f;
+        // Wire walks allocate and grow with the power grid: once a second is enough.
+        foreach (var b in Rebuilt.Where(b => b.Laptop)) Dedupe(b.Laptop);
+        Connect();
+        RefreshStations();
+        if (!LoaderEnvironment.IsDedicatedServer) Models();
+        if (BoltNetwork.isClient) return;
         foreach (var s in Stations.Where(s => (!Active(s.Printer) || !Active(s.Laptop)) && Distance(s.Printer) > RespawnDistance))
         {
             Show(s.Printer, true);
             Show(s.Laptop, true);
         }
         Broadcast();
+    }
+
+    // Focus raycasts every frame, so only while the player is close to a printer or laptop.
+    static bool Near()
+    {
+        if (!LocalPlayer.Transform) return false;
+        var at = LocalPlayer.Transform.position;
+        const float range = (Reach + 3f) * (Reach + 3f);
+        foreach (var b in Rebuilt)
+            if (b.Structure && (b.Structure.transform.position - at).sqrMagnitude < range) return true;
+        foreach (var s in Stations)
+            if (s.Printer && ((s.Printer.transform.position - at).sqrMagnitude < range || s.Laptop && (s.Laptop.transform.position - at).sqrMagnitude < range)) return true;
+        return false;
+    }
+
+    // Our laptops are clones of a bunker laptop whose Start already ran. Mods that add blueprints in Laptop.Start
+    // (e.g. Printable ammo) add them again to each clone: drop duplicate ids and destroyed blueprints.
+    static void Dedupe(Resin3dPrinterLaptop laptop)
+    {
+        var list = laptop._availableBlueprints;
+        if (list == null) return;
+        var seen = new HashSet<int>();
+        for (var i = 0; i < list.Count; i++)
+            if (!list[i] || !seen.Add(list[i].Id)) list.RemoveAt(i--);
+        if (laptop._currentBlueprintIndex >= list.Count) laptop._currentBlueprintIndex = 0;
+    }
+
+    static void Idle()
+    {
+        foreach (var b in Rebuilt)
+        {
+            if (b.Printer) b.Printer.enabled = b.Printer._connectedLaptop;
+            if (b.Laptop) b.Laptop.enabled = b.Laptop._connectedPrinter;
+        }
     }
 
     static bool Wired(Wire from, Wire to)
@@ -573,20 +805,101 @@ public static class Printers
         return false;
     }
 
-    static void Link(Built printer, Built laptop)
+    static bool Busy(Built p) => p.Printer.IsPrinting || p.Printer.HasCompletedPrintsOnTheBed;
+
+    static void Connect()
     {
-        var current = printer.Printer._connectedLaptop;
-        if (current == laptop?.Laptop || (!laptop?.Laptop && printer.Printer.IsPrinting)) return;
-        if (current)
+        var laptops = Rebuilt.Where(b => b.Laptop).ToList();
+        foreach (var l in laptops) l.Linked = l.On == true ? Rebuilt.Where(p => p.Printer && p.On == true && Wired(l.Wire, p.Wire)).OrderBy(p => p.Structure.transform.position.x).ThenBy(p => p.Structure.transform.position.z).ToList() : new List<Built>();
+        foreach (var l in laptops) l.Jammed = l.On == true && laptops.Any(o => o != l && o.On == true && (o.Linked.Intersect(l.Linked).Any() || Wired(l.Wire, o.Wire)));
+        foreach (var l in laptops)
         {
-            current._connectedPrinter = null;
-            current._networkPrinterSet = false;
+            if (l.Jammed) l.Linked = new List<Built>();
+            var current = l.Linked.FirstOrDefault(p => p.Printer == l.Laptop._connectedPrinter);
+            if (!BoltNetwork.isClient && current != null && Busy(current) && !l.Laptop._isFocused) current = l.Linked.FirstOrDefault(p => !Busy(p)) ?? current;
+            Select(l, current ?? l.Linked.FirstOrDefault(p => !Busy(p)) ?? l.Linked.FirstOrDefault());
         }
-        printer.Printer._connectedLaptop = laptop?.Laptop;
-        printer.Printer._networkPrinterLaptopSet = false;
-        if (laptop == null) return;
-        laptop.Laptop._connectedPrinter = printer.Printer;
-        laptop.Laptop._networkPrinterSet = false;
+        foreach (var p in Rebuilt.Where(b => b.Printer && b.Printer._connectedLaptop))
+        {
+            if (Rebuilt.Any(l => l.Laptop && l.Laptop == p.Printer._connectedLaptop && l.Linked.Contains(p))) continue;
+            p.Printer._connectedLaptop = null;
+            p.Printer._networkPrinterLaptopSet = false;
+        }
+    }
+
+    static void Select(Built l, Built p)
+    {
+        var printer = p?.Printer;
+        if ((l.Laptop._connectedPrinter?.Pointer ?? IntPtr.Zero) == (printer?.Pointer ?? IntPtr.Zero)) return;
+        l.Laptop._connectedPrinter = printer;
+        l.Laptop._networkPrinterSet = false;
+        l.Laptop._hasPrinted = p != null && Busy(p);
+        if (p == null) return;
+        printer._connectedLaptop = l.Laptop;
+        printer._networkPrinterLaptopSet = false;
+    }
+
+    static void Cycle(Built l, bool local)
+    {
+        if (l.Linked.Count < 2) return;
+        var next = l.Linked[(l.Linked.FindIndex(p => p.Printer == l.Laptop._connectedPrinter) + 1) % l.Linked.Count];
+        Select(l, next);
+        if (!local) return;
+        Sound("LaptopOn", next.Structure.transform.position);
+        Message($"Printer {l.Linked.IndexOf(next) + 1} of {l.Linked.Count}   [R] next printer");
+        if (BoltNetwork.isClient) Switcher.Request(l.Laptop.transform.position);
+    }
+
+    static void Focus()
+    {
+        var target = Looked();
+        if (_grabbed && _grabbed != target)
+        {
+            Exit(_grabbed);
+            _grabbed = null;
+        }
+        if (target && !Focused(target))
+        {
+            if (target is Resin3dPrinter printer) printer.GrabEnter();
+            else ((Resin3dPrinterLaptop)target).GrabEnter();
+            _grabbed = target;
+        }
+        var laptop = Rebuilt.FirstOrDefault(b => b.Laptop && b.Laptop._isFocused && (b.Linked.Count > 1 || b.Jammed));
+        if (laptop != _shown && laptop?.Jammed == true) Message("No connection: another laptop is interfering");
+        else if (laptop != _shown && laptop != null) Message($"Printer {laptop.Linked.FindIndex(p => p.Printer == laptop.Laptop._connectedPrinter) + 1} of {laptop.Linked.Count}   [R] next printer");
+        _shown = laptop;
+        if (laptop != null && InputSystem.InputMapping.@default.Reload.WasPerformedThisFrame()) Cycle(laptop, true);
+    }
+
+    static bool Focused(Component device) => device is Resin3dPrinter printer ? printer._isFocused : ((Resin3dPrinterLaptop)device)._isFocused;
+
+    static IEnumerable<RaycastHit> Hits()
+    {
+        var cam = LocalPlayer.MainCamTr;
+        foreach (var hit in Physics.RaycastAll(cam.position, cam.forward, Reach, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide).OrderBy(h => h.distance))
+        {
+            if (hit.collider.transform.IsChildOf(LocalPlayer.Transform)) continue;
+            yield return hit;
+            if (!hit.collider.isTrigger) yield break;
+        }
+    }
+
+    static Component Looked()
+    {
+        foreach (var hit in Hits())
+        {
+            var t = hit.collider.transform;
+            var built = Rebuilt.FirstOrDefault(b => b.Device && b.Structure && (t.IsChildOf(b.Structure.transform) || t.IsChildOf(b.Device.transform)));
+            if (built != null) return built.On == true ? built.Device : null;
+            var station = Target(hit);
+            if (station) return station;
+        }
+        return null;
+    }
+
+    static void Message(string text)
+    {
+        if (HudGui._instance) HudGui._instance.DisplayGeneralMessage(text, 3, null);
     }
 
     static void Power(Built b, bool on)
@@ -613,17 +926,13 @@ public static class Printers
         else ((Resin3dPrinterLaptop)device).GrabExit();
     }
 
-    public static Component Target()
+    static Component Target(RaycastHit hit)
     {
-        var cam = LocalPlayer.MainCamTr;
-        foreach (var hit in Physics.RaycastAll(cam.position, cam.forward, Reach, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide).OrderBy(h => h.distance))
-        {
-            var target = (Component)hit.collider.GetComponentInParent<Resin3dPrinterLaptop>() ?? hit.collider.GetComponentInParent<Resin3dPrinter>();
-            if (target && Stations.Any(s => s.Printer == target || s.Laptop == target)) return target;
-            if (!hit.collider.isTrigger) break;
-        }
-        return null;
+        var target = (Component)hit.collider.GetComponentInParent<Resin3dPrinterLaptop>() ?? hit.collider.GetComponentInParent<Resin3dPrinter>();
+        return target && Stations.Any(s => s.Printer == target || s.Laptop == target) ? target : null;
     }
+
+    public static Component Target() => Hits().Select(Target).FirstOrDefault(t => t);
 
     public static void BreakDebug()
     {
@@ -686,10 +995,61 @@ public static class Printers
         }
     }
 
+    [HarmonyPatch(typeof(Resin3dPrinterLaptop), nameof(Resin3dPrinterLaptop.OnStart3dPrintJob))]
+    static class PrintButtonPatch
+    {
+        static void Postfix(Resin3dPrinterLaptop __instance) => PrintAllPatch.Postfix(__instance);
+    }
+
+    [HarmonyPatch(typeof(Resin3dPrinterLaptop), nameof(Resin3dPrinterLaptop.StartPrint))]
+    static class PrintAllPatch
+    {
+        static bool _busy;
+
+        public static void Postfix(Resin3dPrinterLaptop __instance)
+        {
+            if (_busy) return;
+            var l = Rebuilt.FirstOrDefault(b => b.Laptop == __instance);
+            var first = l?.Linked.FirstOrDefault(p => p.Printer == __instance._connectedPrinter);
+            var job = first != null && __instance._availableBlueprints != null && __instance._currentBlueprintIndex < __instance._availableBlueprints.Count ? __instance._availableBlueprints[__instance._currentBlueprintIndex] : null;
+            if (!job) return;
+            _busy = true;
+            try
+            {
+                foreach (var p in l.Linked.Where(p => p != first && p.Printer && !Busy(p) && p.Printer.CurrentResinVolume >= job.RequiredResin).ToList())
+                {
+                    Select(l, p);
+                    __instance.StartPrint(false);
+                }
+            }
+            finally
+            {
+                _busy = false;
+                Select(l, first);
+            }
+        }
+    }
+
     [HarmonyPatch(typeof(PowerGrid), nameof(PowerGrid.StartPowerUpOrDownEvent))]
     static class GridSoundPatch
     {
         static bool Prefix(MonoBehaviour closestDevice) => !closestDevice || Of(closestDevice) == null;
+    }
+
+    [HarmonyPatch(typeof(Resin3dPrinter))]
+    static class PrinterSeenPatch
+    {
+        [HarmonyPostfix, HarmonyPatch(nameof(Resin3dPrinter.Start))] static void Start(Resin3dPrinter __instance) => Seen(__instance);
+        [HarmonyPostfix, HarmonyPatch(nameof(Resin3dPrinter.Attached))] static void Attached(Resin3dPrinter __instance) => Seen(__instance);
+        [HarmonyPostfix, HarmonyPatch(nameof(Resin3dPrinter.SetupPrinterFromNetwork))] static void Setup(Resin3dPrinter __instance) => Seen(__instance);
+    }
+
+    [HarmonyPatch(typeof(Resin3dPrinterLaptop))]
+    static class LaptopSeenPatch
+    {
+        [HarmonyPostfix, HarmonyPatch(nameof(Resin3dPrinterLaptop.Start))] static void Start(Resin3dPrinterLaptop __instance) => Seen(__instance);
+        [HarmonyPostfix, HarmonyPatch(nameof(Resin3dPrinterLaptop.Attached))] static void Attached(Resin3dPrinterLaptop __instance) => Seen(__instance);
+        [HarmonyPostfix, HarmonyPatch(nameof(Resin3dPrinterLaptop.SetupPrinterFromNetwork))] static void Setup(Resin3dPrinterLaptop __instance) => Seen(__instance);
     }
 
     [HarmonyPatch(typeof(ElectricDeviceScrewStructure), nameof(ElectricDeviceScrewStructure.Start))]

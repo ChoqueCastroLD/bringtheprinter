@@ -49,14 +49,25 @@ public static class Blueprint
         system._recipeDatabase.TryGetRecipeById(LegLampRecipeId, out var lamp);
         var printerRecipe = Recipe(PrinterRecipeId);
         var laptopRecipe = Recipe(LaptopRecipeId);
+        foreach (var r in new[] { printerRecipe, laptopRecipe })
+        {
+            Pin(r._builtPrefab);
+            Pin(r._structureNodePrefab);
+        }
         Built(printerRecipe, lamp, printer, 20f, new Vector3(1, -1, 1), 0.45f, Printers.PrinterEntity);
         Built(laptopRecipe, lamp, laptop, 5f, new Vector3(1, -1, 1), 0f, Printers.LaptopEntity);
         LocalizationTools.ItemsTable.AddEntry(PageTitle, "3D Printer");
         var pages = ItemTools.GetHeldPrefab(ItemTools.Identifiers.BlueprintBook).GetComponent<BlueprintBookController>()._pages._pages;
+        var found = false;
         for (var i = 0; i < pages.Count; i++)
-            if (pages[i]._topRecipe == printerRecipe) return;
-        CustomBlueprintManager.CreateBookPage(printerRecipe, laptopRecipe, _page);
-        pages[pages.Count - 1]._pageTitleLocalizationId = PageTitle;
+            if (pages[i]._topRecipe == printerRecipe) found = true;
+        if (!found)
+        {
+            CustomBlueprintManager.CreateBookPage(printerRecipe, laptopRecipe, _page);
+            pages[pages.Count - 1]._pageTitleLocalizationId = PageTitle;
+        }
+        foreach (var (recipe, name) in new[] { (printerRecipe, "3D Printer"), (laptopRecipe, "Printer Laptop") })
+            if (!string.IsNullOrEmpty(recipe._localizationId)) LocalizationTools.ItemsTable.AddEntry(recipe._localizationId, name);
     }
 
     static ScrewStructureRegistration Registration(Transform source, int id, string name, params int[] ingredients)
@@ -151,9 +162,17 @@ public static class Blueprint
             nodes.FirstOrDefault(n => Vector3.Distance(n.transform.position, position) < 0.05f)?.SetAddedIngredients(data.Added, true);
     }
 
+    static readonly List<Il2CppSystem.Object> Kept = new();
+
+    static void Pin(GameObject go)
+    {
+        if (go && go.GetComponent<UnityUtils.PrefabComponentEnabler>() is { } e && e.ComponentsToEnable.Get() is { } list) Kept.Add(list);
+    }
+
     static void OnNodeCreated(StructureCraftingNode node)
     {
         if (!IsOurs(node._recipe)) return;
+        Pin(node.gameObject);
         var root = node.transform;
         var bounds = new Bounds(root.position, Vector3.zero);
         foreach (var r in root.GetComponentsInChildren<MeshRenderer>(true))

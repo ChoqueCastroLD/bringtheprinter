@@ -3,11 +3,15 @@ using SonsSdk.Attributes;
 
 namespace BringThePrinter;
 
-public class BringThePrinter : SonsMod, ICustomSaveable<Printers.Data>, IOnInWorldUpdateReceiver, IOnGameActivatedReceiver
+public class BringThePrinter : SonsMod, ICustomSaveable<Printers.Data>, IOnGameActivatedReceiver, IOnBeforeLoadSaveReceiver
 {
-    public void OnInWorldUpdate()
+    static readonly System.Collections.Generic.HashSet<string> Seen = new();
+    bool _setup;
+
+    static void Tick()
     {
-        Printers.Tick();
+        try { Printers.Tick(); }
+        catch (System.Exception e) { if (Seen.Add(e.Message)) RedLoader.RLog.Error("[BringThePrinter] " + e); }
     }
 
     public string Name => "BringThePrinter";
@@ -15,10 +19,23 @@ public class BringThePrinter : SonsMod, ICustomSaveable<Printers.Data>, IOnInWor
     public Printers.Data Save() => Printers.Save();
     public void Load(Printers.Data obj) => Printers.Load(obj);
 
-    protected override void OnSdkInitialized()
+    protected override void OnSdkInitialized() => Setup();
+
+    public void OnBeforeLoadSave()
     {
+        Setup();
+        Printers.RegisterItems();
+    }
+
+    void Setup()
+    {
+        if (_setup) return;
+        _setup = true;
+        Printers.RegisterItems();
         SonsSaveTools.Register(this);
+        RedLoader.GlobalEvents.OnUpdate.Subscribe(Tick);
         SonsSdk.Networking.Packets.Register(Printers.Net);
+        SonsSdk.Networking.Packets.Register(Printers.Switcher);
         SdkEvents.OnSonsSceneInitialized.Subscribe(s => { if (s == ESonsScene.Title) Printers.Clear(); });
     }
 
@@ -26,7 +43,11 @@ public class BringThePrinter : SonsMod, ICustomSaveable<Printers.Data>, IOnInWor
 
     public void OnGameActivated() => Printers.Activate();
 
-    protected override void OnGameStart() => Printers.Init();
+    protected override void OnGameStart()
+    {
+        Setup();
+        Printers.Init();
+    }
 
     [DebugCommand("spawnprinter")]
     static void SpawnPrinter(string args) => Printers.SpawnDebug();
