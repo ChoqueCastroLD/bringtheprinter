@@ -288,8 +288,12 @@ public static class Printers
         _dirty = true;
     }
 
+    // Rebuilt printers are copies of a bunker one and keep its SerializedName: once wired to a laptop they look like a
+    // bunker station, and breaking them would hand out free parts every time they came back.
+    static bool IsRebuilt(Resin3dPrinter p) => (p._printerName?.StartsWith("BringThePrinter_") ?? false) || Rebuilt.Any(b => b.Printer && b.Printer.Pointer == p.Pointer);
+
     static List<Station> Bunker() => KnownPrinters
-        .Where(p => p && p.gameObject.scene.IsValid() && p._connectedLaptop && p.SerializedName.StartsWith("Resin3dPrinter_"))
+        .Where(p => p && p.gameObject.scene.IsValid() && p._connectedLaptop && p.SerializedName.StartsWith("Resin3dPrinter_") && !IsRebuilt(p))
         .Select(p => new Station { Printer = p, Laptop = p._connectedLaptop }).ToList();
 
     // The networked printer and laptop prefabs the bunker ones are spawned from.
@@ -304,7 +308,7 @@ public static class Printers
     // Clients get the bunker printers as network copies, maybe after Activate: pick up new ones, drop destroyed ones.
     static void RefreshStations()
     {
-        var gone = Stations.RemoveAll(s => !s.Printer || !s.Laptop);
+        var gone = Stations.RemoveAll(s => !s.Printer || !s.Laptop || IsRebuilt(s.Printer));
         if (!_dirty)
         {
             if (gone > 0) _sent = null;
@@ -617,6 +621,7 @@ public static class Printers
 
     static void Broken(Station s, bool laptop)
     {
+        if (!Stations.Contains(s)) return;
         if (BoltNetwork.isClient)
         {
             Node(laptop ? s.Laptop : s.Printer).RepairBreak();
