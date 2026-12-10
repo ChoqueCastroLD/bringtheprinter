@@ -146,7 +146,8 @@ public static class Blueprint
 
     static IEnumerator RestoreRoutine(List<Pending> pending)
     {
-        if (!StructureCraftingSystem.TryGetInstance(out var system)) yield break;
+        // Each Nodes() is a search through every loaded object: skip it when there is nothing to put back.
+        if (pending == null || pending.Count == 0 || !StructureCraftingSystem.TryGetInstance(out var system)) yield break;
         var existing = Nodes();
         var placed = new List<(Pending Data, Vector3 Position)>();
         foreach (var p in pending)
@@ -156,6 +157,7 @@ public static class Blueprint
             system.PlaceStructureNode(Recipe(p.Recipe), position, Quaternion.Euler(0, p.Yaw, 0));
             placed.Add((p, position));
         }
+        if (placed.Count == 0) yield break;
         yield return null;
         var nodes = Nodes();
         foreach (var (data, position) in placed)

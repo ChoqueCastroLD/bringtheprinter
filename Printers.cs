@@ -226,13 +226,25 @@ public static class Printers
     {
         var (p, printer) = (b.Placed, b.Printer);
         printer._currentResinVolume = p.Resin;
-        var job = p.Printing || p.Done ? Resources.FindObjectsOfTypeAll<PrintedItemBlueprint>().FirstOrDefault(x => x.Id == p.Job) : null;
+        var job = p.Printing || p.Done ? Job(p.Job) : null;
         if (job)
         {
             printer.LoadBlueprint(job);
             printer.StartPrint(p.Done ? job.TotalPrintTime : p.Time);
         }
         if (BoltNetwork.isServer) printer.RefillResin(0, true);
+    }
+
+    // The game's print blueprints, looked up by id (one search for all of them, not one per printer).
+    static readonly Dictionary<int, PrintedItemBlueprint> Jobs = new();
+
+    static PrintedItemBlueprint Job(int id)
+    {
+        if (Jobs.TryGetValue(id, out var job) && job) return job;
+        Jobs.Clear();
+        foreach (var b in Resources.FindObjectsOfTypeAll<PrintedItemBlueprint>())
+            if (b) Jobs[b.Id] = b;
+        return Jobs.TryGetValue(id, out job) ? job : null;
     }
 
     public static void Load(Data data)
@@ -550,6 +562,7 @@ public static class Printers
     static IEnumerator RestoreBuilt()
     {
         yield return null;
+        if (State.Printers.Count == 0) yield break; // nothing to put back: skip the scene search
         var existing = Object.FindObjectsOfType<ElectricDeviceScrewStructure>().Where(s => Blueprint.IsOurs(s._recipe)).ToList();
         foreach (var p in State.Printers.ToList())
         {
