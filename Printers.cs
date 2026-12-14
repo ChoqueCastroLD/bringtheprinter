@@ -83,11 +83,19 @@ public static class Printers
         public Wire Wire => Structure.GetComponent<Wire>();
     }
 
+    // A SonsSdk packet is one raw UDP datagram: never sent again when lost, and dropped whole above 2400 bytes. So the
+    // station list goes out in numbered parts with a version, the hello is retried until a whole version arrived, and
+    // every change is sent twice.
     public class Sync : Packets.NetEvent
     {
         // Stations are identified by the printer position: on clients the bunker printers are network copies that
         // all share one SerializedName, so their list order does not match the server's.
-        public override string Id => "BringThePrinter_Stations2";
+        // (3: the state is sent in parts)
+        public override string Id => "BringThePrinter_Stations3";
+
+        // 40 stations x 20 bytes = 800 bytes per part.
+        const int PerPart = 40, Retries = 5;
+        const float RetryAfter = 2, Again = 0.3f;
 
         // kind: 0 = send me the state, 1 = break printer, 2 = take laptop
         public void Request(Vector3 printer, int kind)
@@ -98,17 +106,107 @@ public static class Printers
             Send(p);
         }
 
+        // ---- host ----
+
+        int _version;
+
         public void Broadcast(List<(Vector3 Printer, bool PrinterOn, bool LaptopOn)> state)
         {
-            var p = NewPacket(4 + state.Count * 20, GlobalTargets.Everyone);
-            p.Packet.WriteInt(state.Count);
-            foreach (var s in state)
+            var version = ++_version;
+            SendParts(state, version, null);
+            Later(state, version).RunCoro();
+        }
+
+        IEnumerator Later(List<(Vector3, bool, bool)> state, int version)
+        {
+            yield return new WaitForSeconds(Again);
+            if (BoltNetwork.isServer && version == _version) SendParts(state, version, null);
+        }
+
+        public void Answer(List<(Vector3 Printer, bool PrinterOn, bool LaptopOn)> state, BoltConnection to) => SendParts(state, _version, to);
+
+        // A handful of stations in practice; every part fits well under the limit, and a few go out in one frame safely.
+        void SendParts(List<(Vector3 Printer, bool PrinterOn, bool LaptopOn)> state, int version, BoltConnection to)
+        {
+            var parts = Mathf.Max(1, (state.Count + PerPart - 1) / PerPart);
+            for (var part = 0; part < parts; part++)
             {
-                WriteVector(p.Packet, s.Printer);
-                p.Packet.WriteBool(s.PrinterOn);
-                p.Packet.WriteBool(s.LaptopOn);
+                var from = part * PerPart;
+                var n = Mathf.Min(PerPart, state.Count - from);
+                var size = 10 + n * 20;
+                var p = to != null ? NewPacket(size, to) : NewPacket(size, GlobalTargets.Everyone);
+                p.Packet.WriteInt(version);
+                p.Packet.WriteUShort((ushort)part);
+                p.Packet.WriteUShort((ushort)parts);
+                p.Packet.WriteUShort((ushort)n);
+                for (var i = from; i < from + n; i++)
+                {
+                    WriteVector(p.Packet, state[i].Printer);
+                    p.Packet.WriteBool(state[i].PrinterOn);
+                    p.Packet.WriteBool(state[i].LaptopOn);
+                }
+                Send(p);
             }
-            Send(p);
+        }
+
+        // ---- client ----
+
+        int _have = -1, _building = -1, _asks;
+        List<(Vector3, bool, bool)>[] _parts;
+        bool _asking;
+
+        // On joining: ask for the state, and again every couple of seconds (a few times) until a whole version is in.
+        public void Hello()
+        {
+            if (!BoltNetwork.isClient) return;
+            _have = _building = -1;
+            _parts = null;
+            _asks = 0;
+            Ask();
+            if (!_asking) Retry().RunCoro();
+        }
+
+        void Ask()
+        {
+            _asks++;
+            Request(Vector3.zero, 0);
+        }
+
+        IEnumerator Retry()
+        {
+            _asking = true;
+            while (BoltNetwork.isClient && _asks < Retries)
+            {
+                yield return new WaitForSeconds(RetryAfter);
+                if (_have >= 0 || !BoltNetwork.isClient) break;
+                RLog.Msg("Bring the Printer: no station state from the host yet, asking again");
+                Ask();
+            }
+            _asking = false;
+        }
+
+        void ReadPart(UdpPacket packet)
+        {
+            var version = packet.ReadInt();
+            var part = packet.ReadUShort();
+            var parts = packet.ReadUShort();
+            var n = packet.ReadUShort();
+            // A repeat of the version already applied, or an older one, changes nothing.
+            if (version <= _have || version < _building || part >= parts) return;
+            if (version > _building)
+            {
+                _building = version;
+                _parts = new List<(Vector3, bool, bool)>[parts];
+            }
+            if (part >= _parts.Length) return;
+            var list = new List<(Vector3, bool, bool)>();
+            for (var i = 0; i < n; i++) list.Add((ReadVector(packet), packet.ReadBool(), packet.ReadBool()));
+            _parts[part] = list;
+            if (_parts.Any(x => x == null)) return;
+            var state = _parts.SelectMany(x => x).ToList();
+            _have = version;
+            _parts = null;
+            Apply(state);
         }
 
         static void WriteVector(UdpPacket p, Vector3 v)
@@ -125,34 +223,54 @@ public static class Printers
             if (BoltNetwork.isServer)
             {
                 var at = ReadVector(packet);
-                Requested(at, packet.ReadInt());
+                var kind = packet.ReadInt();
+                if (kind == 0 && fromConnection != null) Answer(CurrentState(), fromConnection);
+                else Requested(at, kind);
                 return;
             }
-            var n = packet.ReadInt();
-            var state = new List<(Vector3, bool, bool)>();
-            for (var i = 0; i < n; i++) state.Add((ReadVector(packet), packet.ReadBool(), packet.ReadBool()));
-            Apply(state);
+            ReadPart(packet);
         }
     }
 
+    // Absolute: the laptop and the printer it should now use, so a lost or repeated message can't shift the choice.
     public class Switch : Packets.NetEvent
     {
-        public override string Id => "BringThePrinter_Switch";
+        // (2: carries the chosen printer)
+        public override string Id => "BringThePrinter_Switch2";
 
-        public void Request(Vector3 laptop)
+        public void Request(Vector3 laptop, Vector3 printer)
         {
-            var p = NewPacket(12, GlobalTargets.OnlyServer);
+            Send(laptop, printer);
+            Again(laptop, printer).RunCoro();
+        }
+
+        // Sent twice (now and a moment later): choosing the same printer again changes nothing.
+        IEnumerator Again(Vector3 laptop, Vector3 printer)
+        {
+            yield return new WaitForSeconds(0.3f);
+            if (BoltNetwork.isClient) Send(laptop, printer);
+        }
+
+        void Send(Vector3 laptop, Vector3 printer)
+        {
+            var p = NewPacket(24, GlobalTargets.OnlyServer);
             p.Packet.WriteFloat(laptop.x);
             p.Packet.WriteFloat(laptop.y);
             p.Packet.WriteFloat(laptop.z);
+            p.Packet.WriteFloat(printer.x);
+            p.Packet.WriteFloat(printer.y);
+            p.Packet.WriteFloat(printer.z);
             Send(p);
         }
 
         public override void Read(UdpPacket packet, BoltConnection fromConnection)
         {
             var at = new Vector3(packet.ReadFloat(), packet.ReadFloat(), packet.ReadFloat());
+            var to = new Vector3(packet.ReadFloat(), packet.ReadFloat(), packet.ReadFloat());
             var laptop = Rebuilt.FirstOrDefault(b => b.Laptop && Vector3.Distance(b.Laptop.transform.position, at) < 0.1f);
-            if (BoltNetwork.isServer && laptop != null) Cycle(laptop, false);
+            if (!BoltNetwork.isServer || laptop == null) return;
+            var printer = laptop.Linked.FirstOrDefault(p => p.Structure && Vector3.Distance(p.Structure.transform.position, to) < 0.1f);
+            if (printer != null) Select(laptop, printer);
         }
     }
 
@@ -352,7 +470,7 @@ public static class Printers
             return;
         }
 
-        if (BoltNetwork.isClient) Net.Request(Vector3.zero, 0);
+        if (BoltNetwork.isClient) Net.Hello();
         else if (!_spawned) SpawnAll(); // Load may have done it already
         Models();
     }
@@ -709,10 +827,13 @@ public static class Printers
         else if (c.TryCast<Behaviour>() is { } b) b.enabled = on;
     }
 
+    static List<(Vector3 Printer, bool PrinterOn, bool LaptopOn)> CurrentState() =>
+        Stations.Where(s => s.Printer && s.Laptop).Select(s => (s.Printer.transform.position, Active(s.Printer), Active(s.Laptop))).ToList();
+
     static void Broadcast()
     {
         if (!BoltNetwork.isServer) return;
-        var state = Stations.Where(s => s.Printer && s.Laptop).Select(s => (s.Printer.transform.position, Active(s.Printer), Active(s.Laptop))).ToList();
+        var state = CurrentState();
         var key = string.Join(";", state.Select(s => $"{s.Item1}{s.Item2}{s.Item3}"));
         if (key == _sent) return;
         _sent = key;
@@ -865,7 +986,7 @@ public static class Printers
         if (!local) return;
         Sound("LaptopOn", next.Structure.transform.position);
         Message($"Printer {l.Linked.IndexOf(next) + 1} of {l.Linked.Count}   [R] next printer");
-        if (BoltNetwork.isClient) Switcher.Request(l.Laptop.transform.position);
+        if (BoltNetwork.isClient) Switcher.Request(l.Laptop.transform.position, next.Structure.transform.position);
     }
 
     static void Focus()
@@ -1078,4 +1199,12 @@ public static class Printers
             if (Blueprint.IsOurs(__instance._recipe)) Track(__instance);
         }
     }
+}
+
+// Bolt reports some SonsSdk packets as lost (they are raw, so Bolt has no record of them) and then throws a
+// NullReferenceException in EventChannel.Lost for each. The lost "packet" is null for them; skip those.
+[HarmonyPatch(typeof(BoltConnection), "PacketLost")]
+static class SdkPacketLostFix
+{
+    static bool Prefix(Bolt.Packet packet) => packet != null;
 }
