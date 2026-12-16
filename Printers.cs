@@ -331,7 +331,8 @@ public static class Printers
         Drops.RemoveAll(d => !d.Go || !d.Go.activeInHierarchy);
         State.Blueprints = Blueprint.Save();
         State.Drops = Drops.Select(d => new Drop { Id = d.Id, X = d.Go.transform.position.x, Y = d.Go.transform.position.y, Z = d.Go.transform.position.z }).ToList();
-        return State;
+        // The SDK also writes mod data into each player's own save: a client's view of the host's world must not travel.
+        return BoltNetwork.isClient ? new Data() : State;
     }
 
     static void Store(Built b)
@@ -367,6 +368,8 @@ public static class Printers
 
     public static void Load(Data data)
     {
+        // A joining client may read its own player save: the world (and its blueprints) is the host's.
+        if (BoltNetwork.isClient) data = null;
         State = data ?? new Data();
         State.Printers ??= new();
         State.Drops ??= new();
@@ -743,6 +746,8 @@ public static class Printers
         if (b.Device && !BoltNetwork.isClient) Destroy(b.Device.gameObject);
         return true;
     });
+
+    internal static void GiveBack(int id, Vector3 position) => SpawnPickup(id, position);
 
     static void SpawnPickup(int id, Vector3 position)
     {

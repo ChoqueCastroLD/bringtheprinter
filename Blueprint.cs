@@ -134,10 +134,15 @@ public static class Blueprint
         recipe._builtPrefab = built;
     }
 
+    // Placed blueprints only. In multiplayer every placed node is a Bolt entity and lives in DontDestroyOnLoad, so a DDOL
+    // node counts when its entity is attached; the SDK's templates (DDOL, no attached entity, at the origin) never do.
     static List<StructureCraftingNode> Nodes() => Resources.FindObjectsOfTypeAll<StructureCraftingNode>()
-        .Where(n => IsOurs(n._recipe) && n.gameObject.scene.IsValid() && n.gameObject.scene.name != "DontDestroyOnLoad").ToList();
+        .Where(n => IsOurs(n._recipe) && n.gameObject.scene.IsValid() && n.transform.position != Vector3.zero
+            && (n.gameObject.scene.name != "DontDestroyOnLoad" || n.GetComponent<BoltEntity>() is { } e && e.isAttached)).ToList();
 
-    public static List<Pending> Save() => Nodes().Select(n => new Pending
+    // (A client's copy of the world is not the world: it keeps nothing, or its unconfirmed nodes would come back as real
+    // blueprints wherever that save is loaded.)
+    public static List<Pending> Save() => BoltNetwork.isClient ? new List<Pending>() : Nodes().Select(n => new Pending
     {
         Recipe = n._recipe._id, X = n.transform.position.x, Y = n.transform.position.y, Z = n.transform.position.z, Yaw = n.transform.eulerAngles.y, Added = n.CountAddedIngredients()
     }).ToList();
@@ -158,10 +163,40 @@ public static class Blueprint
             placed.Add((p, position));
         }
         if (placed.Count == 0) yield break;
-        yield return null;
-        var nodes = Nodes();
-        foreach (var (data, position) in placed)
-            nodes.FirstOrDefault(n => Vector3.Distance(n.transform.position, position) < 0.05f)?.SetAddedIngredients(data.Added, true);
+        // In multiplayer a placed node appears a few frames later: look again (a few times at most) until all are there.
+        for (var tries = 0; tries < 10 && placed.Count > 0; tries++)
+        {
+            yield return tries == 0 ? null : new WaitForSeconds(0.5f);
+            var nodes = Nodes();
+            foreach (var (data, position) in placed.ToList())
+                if (nodes.FirstOrDefault(n => Vector3.Distance(n.transform.position, position) < 0.05f) is { } node)
+                {
+                    node.SetAddedIngredients(data.Added, true);
+                    placed.Remove((data, position));
+                }
+        }
+    }
+
+    // Cancelling a blueprint gives back what was put in, but the game only drops its own items: the printer parts and
+    // the laptop (this mod's items) were lost. Whoever cancels it gives them back (the game drops its own items from that
+    // player's game too: on a server only the entity is destroyed), once per node.
+    static readonly HashSet<int> Refunded = new();
+
+    [HarmonyLib.HarmonyPatch(typeof(StructureCraftingNode), nameof(StructureCraftingNode.CancelStructure))]
+    static class CancelPatch
+    {
+        static void Prefix(StructureCraftingNode __instance)
+        {
+            try
+            {
+                if (!__instance || !IsOurs(__instance._recipe) || !Refunded.Add(__instance.GetInstanceID())) return;
+                var id = __instance._recipe._id == PrinterRecipeId ? Printers.PartsId : Printers.LaptopId;
+                var applied = 0;
+                foreach (var link in __instance._craftingIngredientLinks) if (link?.Ingredient != null && link.Ingredient.ItemId == id) applied += link.AppliedCount;
+                for (var i = 0; i < applied; i++) Printers.GiveBack(id, __instance.transform.position + Vector3.up * (0.4f + 0.3f * i));
+            }
+            catch (System.Exception e) { RLog.Error(e); }
+        }
     }
 
     static readonly List<Il2CppSystem.Object> Kept = new();
