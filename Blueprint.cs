@@ -32,6 +32,20 @@ public static class Blueprint
 
     public static StructureRecipe Recipe(int id) => CustomBlueprintManager.GetProcessedRecipes().First(r => r._id == id);
 
+    /// <summary>The SDK's blueprint template (made from the lean-to when the game activates). In some games it is not
+    /// there yet when the world starts (crash reports: a null instantiate in SetupObjectAsCraftingNode), so it is made
+    /// here if needed; false while the game cannot make it yet.</summary>
+    public static bool Ready()
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var field = typeof(CustomBlueprintManager).GetField("_craftingNodePrefab", flags);
+        if (field == null) return true; // another SDK: let it do its own thing
+        if (field.GetValue(null) is StructureCraftingNode node && node) return true;
+        try { typeof(CustomBlueprintManager).GetMethod("InitializePrefabs", flags)?.Invoke(null, null); }
+        catch (System.Exception e) { RLog.Msg("Bring the Printer: blueprints not ready yet (" + (e.InnerException ?? e).Message + ")"); }
+        return field.GetValue(null) is StructureCraftingNode made && made;
+    }
+
     public static void Register(Transform printer, Transform laptop)
     {
         if (_printer == null)
@@ -54,8 +68,11 @@ public static class Blueprint
             Pin(r._builtPrefab);
             Pin(r._structureNodePrefab);
         }
+        // (Built swaps in the printer's own structure: the SDK's first copy is left over, and hidden too)
+        var sdkBuilt = new[] { printerRecipe._builtPrefab, laptopRecipe._builtPrefab };
         Built(printerRecipe, lamp, printer, 20f, new Vector3(1, -1, 1), 0.45f, Printers.PrinterEntity);
         Built(laptopRecipe, lamp, laptop, 5f, new Vector3(1, -1, 1), 0f, Printers.LaptopEntity);
+        Templates.Hide(_printer.prefab, printerRecipe._structureNodePrefab, printerRecipe._builtPrefab, _laptop.prefab, laptopRecipe._structureNodePrefab, laptopRecipe._builtPrefab, sdkBuilt[0], sdkBuilt[1]);
         LocalizationTools.ItemsTable.AddEntry(PageTitle, "3D Printer");
         var pages = ItemTools.GetHeldPrefab(ItemTools.Identifiers.BlueprintBook).GetComponent<BlueprintBookController>()._pages._pages;
         var found = false;

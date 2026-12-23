@@ -387,6 +387,8 @@ public static class Printers
         // printer prefabs. RefreshStations picks up the bunker stations once they load.
         var template = bunker.Count > 0 ? bunker[0] : BoltNetwork.isClient ? PrefabTemplate() : null;
         if (template == null) return;
+        // (asked again a moment later by Tick while it is not)
+        if (!Blueprint.Ready()) { _retryAt = Time.time + 2; return; }
 
         Stations.Clear();
         Stations.AddRange(bunker);
@@ -469,6 +471,7 @@ public static class Printers
         Activate();
         if (_template == null)
         {
+            if (_retryAt > 0) return; // waiting for the blueprint system, not for the bunker
             RLog.Error("No bunker 3D printers found");
             return;
         }
@@ -869,8 +872,12 @@ public static class Printers
         return d;
     }
 
+    static float _retryAt;
+
     public static void Tick()
     {
+        // The blueprint system was not ready when the world started: the printers come up as soon as it is.
+        if (_template == null && _retryAt > 0 && Time.time > _retryAt) { _retryAt = 0; Init(); }
         if (_template == null || !LocalPlayer.Transform && !LoaderEnvironment.IsDedicatedServer) return;
         Update();
         if (LocalPlayer.Transform && LocalPlayer.IsInWorld && (_near || _grabbed || _shown != null)) Focus();
