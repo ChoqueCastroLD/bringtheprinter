@@ -5,6 +5,7 @@ using RedLoader;
 using RedLoader.Utils;
 using Sons.Crafting.Structures;
 using Sons.Electricity;
+using Sons.Gameplay;
 using Sons.Input;
 using Sons.Items.Core;
 using Sons.Weapon;
@@ -77,6 +78,8 @@ public static class Printers
         public bool? On, Held;
         public bool Jammed;
         public List<Built> Linked = new();
+        // The structure's parent when Follow last looked (-1: not yet).
+        public IntPtr Parent = new(-1);
         public Component Device => Printer ? Printer : Laptop;
         public bool IsPrinter => Placed.Recipe == Blueprint.PrinterRecipeId;
         public bool Powered => Power._hasPower && !Power._isOverloaded;
@@ -235,44 +238,45 @@ public static class Printers
     // Absolute: the laptop and the printer it should now use, so a lost or repeated message can't shift the choice.
     public class Switch : Packets.NetEvent
     {
-        // (2: carries the chosen printer)
-        public override string Id => "BringThePrinter_Switch2";
+        // (3: names the laptop and the printer by their network ids, not by where they stand: on a moving raft the
+        // host and a client don't see them at quite the same spot)
+        public override string Id => "BringThePrinter_Switch3";
 
-        public void Request(Vector3 laptop, Vector3 printer)
+        public void Request(Built laptop, Built printer)
         {
-            Send(laptop, printer);
-            Again(laptop, printer).RunCoro();
+            var (l, p) = (IdOf(laptop), IdOf(printer));
+            if (l == 0 || p == 0) return;
+            Send(l, p);
+            Again(l, p).RunCoro();
         }
 
         // Sent twice (now and a moment later): choosing the same printer again changes nothing.
-        IEnumerator Again(Vector3 laptop, Vector3 printer)
+        IEnumerator Again(ulong laptop, ulong printer)
         {
             yield return new WaitForSeconds(0.3f);
             if (BoltNetwork.isClient) Send(laptop, printer);
         }
 
-        void Send(Vector3 laptop, Vector3 printer)
+        void Send(ulong laptop, ulong printer)
         {
-            var p = NewPacket(24, GlobalTargets.OnlyServer);
-            p.Packet.WriteFloat(laptop.x);
-            p.Packet.WriteFloat(laptop.y);
-            p.Packet.WriteFloat(laptop.z);
-            p.Packet.WriteFloat(printer.x);
-            p.Packet.WriteFloat(printer.y);
-            p.Packet.WriteFloat(printer.z);
+            var p = NewPacket(16, GlobalTargets.OnlyServer);
+            p.Packet.WriteULong(laptop);
+            p.Packet.WriteULong(printer);
             Send(p);
         }
 
         public override void Read(UdpPacket packet, BoltConnection fromConnection)
         {
-            var at = new Vector3(packet.ReadFloat(), packet.ReadFloat(), packet.ReadFloat());
-            var to = new Vector3(packet.ReadFloat(), packet.ReadFloat(), packet.ReadFloat());
-            var laptop = Rebuilt.FirstOrDefault(b => b.Laptop && Vector3.Distance(b.Laptop.transform.position, at) < 0.1f);
-            if (!BoltNetwork.isServer || laptop == null) return;
-            var printer = laptop.Linked.FirstOrDefault(p => p.Structure && Vector3.Distance(p.Structure.transform.position, to) < 0.1f);
+            var (l, p) = (packet.ReadULong(), packet.ReadULong());
+            if (!BoltNetwork.isServer) return;
+            var laptop = Rebuilt.FirstOrDefault(b => b.Laptop && IdOf(b) == l);
+            var printer = laptop?.Linked.FirstOrDefault(b => IdOf(b) == p);
             if (printer != null) Select(laptop, printer);
         }
     }
+
+    // The network id of a built printer or laptop: its structure's entity (0 when it has none).
+    static ulong IdOf(Built b) => b?.Structure && b.Structure.GetComponent<BoltEntity>() is { } e && e.isAttached ? e.networkId.PackedValue : 0;
 
     public static Sync Net { get; } = new();
     public static Switch Switcher { get; } = new();
@@ -313,6 +317,7 @@ public static class Printers
         State = new Data();
         Stations.Clear();
         Rebuilt.Clear();
+        Fresh.Clear();
         Drops.Clear();
         Hidden.Clear();
         KnownPrinters.Clear();
@@ -327,6 +332,8 @@ public static class Printers
     public static Data Save()
     {
         Prune();
+        // Where each one stands now: a raft carries them away from where they were built.
+        foreach (var b in Rebuilt.Where(b => b.Structure)) Where(b.Placed, b.Structure.transform);
         foreach (var b in Rebuilt.Where(b => b.Printer)) Store(b);
         Drops.RemoveAll(d => !d.Go || !d.Go.activeInHierarchy);
         State.Blueprints = Blueprint.Save();
@@ -334,6 +341,13 @@ public static class Printers
         // The SDK also writes mod data into each player's own save: a client's view of the host's world must not travel.
         return BoltNetwork.isClient ? new Data() : State;
     }
+
+    static void Where(Placed p, Transform t) => (p.X, p.Y, p.Z, p.Yaw) = (t.position.x, t.position.y, t.position.z, t.eulerAngles.y);
+
+    // How far a saved printer may be from the structure the game put back (a raft rocks a little while the world loads).
+    const float Match = 0.3f;
+
+    static float Distance(Placed p, Transform t) => Vector3.Distance(new Vector3(p.X, p.Y, p.Z), t.position);
 
     static void Store(Built b)
     {
@@ -691,13 +705,43 @@ public static class Printers
     {
         yield return null;
         if (State.Printers.Count == 0) yield break; // nothing to put back: skip the scene search
-        var existing = Object.FindObjectsOfType<ElectricDeviceScrewStructure>().Where(s => Blueprint.IsOurs(s._recipe)).ToList();
-        foreach (var p in State.Printers.ToList())
+        var free = Object.FindObjectsOfType<ElectricDeviceScrewStructure>().Where(s => Blueprint.IsOurs(s._recipe)).ToList();
+        var missing = new List<Placed>();
+        // The ones from this save only (Track may have added new ones for structures it couldn't place yet).
+        foreach (var p in State.Printers.Where(p => !Fresh.Contains(p)).ToList())
         {
-            var position = new Vector3(p.X, p.Y, p.Z);
-            if (existing.Any(s => s._recipe._id == p.Recipe && Vector3.Distance(s.transform.position, position) < 0.05f)) continue;
-            Spawn(Blueprint.Recipe(p.Recipe)._builtPrefab, position, Quaternion.Euler(0, p.Yaw, 0));
+            var s = free.Where(s => s._recipe._id == p.Recipe && Distance(p, s.transform) < Match).OrderBy(s => Distance(p, s.transform)).FirstOrDefault();
+            if (s) free.Remove(s);
+            else missing.Add(p);
         }
+        foreach (var p in missing)
+        {
+            // Not where it was written down: a raft carried it off (saves before 1.4.15 kept where it was built). The
+            // game put it back on the raft, so it isn't lost: that structure gets this printer's state.
+            var s = free.Where(s => s._recipe._id == p.Recipe).OrderBy(s => Distance(p, s.transform)).FirstOrDefault();
+            if (s)
+            {
+                free.Remove(s);
+                Moved(p, s);
+                continue;
+            }
+            Spawn(Blueprint.Recipe(p.Recipe)._builtPrefab, new Vector3(p.X, p.Y, p.Z), Quaternion.Euler(0, p.Yaw, 0));
+        }
+        Fresh.Clear();
+    }
+
+    // Entries Track made this session, for structures with no saved printer at their spot.
+    static readonly HashSet<Placed> Fresh = new();
+
+    static void Moved(Placed p, ElectricDeviceScrewStructure s)
+    {
+        Where(p, s.transform);
+        var b = Rebuilt.FirstOrDefault(b => b.Structure == s);
+        if (b == null || b.Placed == p) return; // not tracked yet: Track finds it at its new spot
+        State.Printers.Remove(b.Placed);
+        Fresh.Remove(b.Placed);
+        b.Placed = p;
+        if (b.Printer && !BoltNetwork.isClient) Restore(b);
     }
 
     public static void Track(ElectricDeviceScrewStructure structure)
@@ -706,11 +750,13 @@ public static class Printers
         var t = structure.transform;
         var id = structure._recipe._id;
         var built = new Built { Structure = structure, Power = structure.GetComponent<PowerFlowIndicator>() };
-        built.Placed = State.Printers.FirstOrDefault(p => p.Recipe == id && Vector3.Distance(new Vector3(p.X, p.Y, p.Z), t.position) < 0.05f && Rebuilt.All(b => b.Placed != p));
+        built.Placed = State.Printers.Where(p => p.Recipe == id && Distance(p, t) < Match && Rebuilt.All(b => b.Placed != p)).OrderBy(p => Distance(p, t)).FirstOrDefault();
         if (built.Placed == null)
         {
-            built.Placed = new Placed { Recipe = id, X = t.position.x, Y = t.position.y, Z = t.position.z, Yaw = t.eulerAngles.y };
+            built.Placed = new Placed { Recipe = id };
+            Where(built.Placed, t);
             State.Printers.Add(built.Placed);
+            Fresh.Add(built.Placed);
         }
         structure._device.ToggleState(true);
         foreach (var l in structure.GetComponentsInChildren<ElectricLight>(true).Where(l => l._materialPropertyBlock == null)) l._materialPropertyBlock = new MaterialPropertyBlock();
@@ -733,17 +779,62 @@ public static class Printers
         }
         else b.Laptop._connectedPrinter = null;
         Power(b, false);
+        Follow(b);
+    }
+
+    // The game puts a structure built on a raft (or on a table the raft carries) under the raft, and the raft no longer
+    // collides with it. The printer or laptop itself is another object: it goes there too, at the structure's own spot,
+    // or the raft would leave it behind floating where it was built, and be stuck against it.
+    static void Follow(Built b)
+    {
+        if (!b.Device || !b.Structure) return;
+        var s = b.Structure.transform;
+        var parent = s.parent;
+        var key = parent ? parent.Pointer : IntPtr.Zero;
+        if (key == b.Parent) return;
+        b.Parent = key;
+        var d = b.Device.transform;
+        var raft = RaftOf(parent);
+        if (!raft)
+        {
+            // On the ground, a table...: where it always was.
+            if (d.parent) d.SetParent(null, false);
+            d.SetPositionAndRotation(s.position, s.rotation);
+            return;
+        }
+        d.SetParent(parent, false);
+        d.SetLocalPositionAndRotation(s.localPosition, s.localRotation);
+        raft.SetIgnoreCollidersOnChild(d, true);
+    }
+
+    // (By hand: GetComponentInParent skips a raft the game has switched off while nobody is near it.)
+    static RaftController RaftOf(Transform t)
+    {
+        for (; t; t = t.parent)
+            if (t.GetComponent<RaftController>() is { } raft) return raft;
+        return null;
     }
 
     static void Adopt()
     {
+        // Copies of our own printers and laptops only (never a bunker one), not taken yet.
+        var taken = new HashSet<IntPtr>(Rebuilt.Where(b => b.Device).Select(b => b.Device.gameObject.Pointer));
         var free = KnownPrinters.Where(p => p).Select(p => p.gameObject)
-            .Concat(KnownLaptops.Where(l => l).Select(l => l.gameObject)).ToList();
-        foreach (var b in Rebuilt.Where(b => !b.Device))
-        {
-            var go = free.FirstOrDefault(g => (g.GetComponent<Resin3dPrinter>() != null) == b.IsPrinter && Vector3.Distance(g.transform.position, b.Structure.transform.position) < 0.1f);
-            if (go) Attach(b, go);
-        }
+            .Concat(KnownLaptops.Where(l => l).Select(l => l.gameObject))
+            .Where(g => !taken.Contains(g.Pointer) && g.GetComponent<BoltEntity>() is { } e && (e._prefabId == PrinterDevice || e._prefabId == LaptopDevice)).ToList();
+        if (free.Count == 0) return;
+        // Closest pairs first, up to 2 m apart: the host sends each copy where it stands at that moment, and on a raft
+        // that is moving, the structure here may be a little behind.
+        var pairs = (from b in Rebuilt
+                     where !b.Device && b.Structure
+                     from g in free
+                     where (g.GetComponent<Resin3dPrinter>() != null) == b.IsPrinter
+                     let d = Vector3.Distance(g.transform.position, b.Structure.transform.position)
+                     where d < 2f
+                     orderby d
+                     select (b, g)).ToList();
+        foreach (var (b, g) in pairs)
+            if (!b.Device && taken.Add(g.Pointer)) Attach(b, g);
     }
 
     static void Prune() => Rebuilt.RemoveAll(b =>
@@ -894,7 +985,11 @@ public static class Printers
         Prune();
         _near = Near();
         if (BoltNetwork.isClient && Rebuilt.Any(b => !b.Device)) Adopt();
-        foreach (var b in Rebuilt) Power(b, b.Powered);
+        foreach (var b in Rebuilt)
+        {
+            Power(b, b.Powered);
+            Follow(b);
+        }
         if (LoaderEnvironment.IsDedicatedServer) Idle();
 
         if (Time.time < _nextScan) return;
@@ -1002,7 +1097,7 @@ public static class Printers
         if (!local) return;
         Sound("LaptopOn", next.Structure.transform.position);
         Message($"Printer {l.Linked.IndexOf(next) + 1} of {l.Linked.Count}   [R] next printer");
-        if (BoltNetwork.isClient) Switcher.Request(l.Laptop.transform.position, next.Structure.transform.position);
+        if (BoltNetwork.isClient) Switcher.Request(l, next);
     }
 
     static void Focus()
