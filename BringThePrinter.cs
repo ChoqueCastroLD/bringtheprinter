@@ -5,6 +5,9 @@ namespace BringThePrinter;
 
 public class BringThePrinter : SonsMod, ICustomSaveable<Printers.Data>, IOnGameActivatedReceiver, IOnBeforeLoadSaveReceiver
 {
+    // Only on the official RedLoader (OfficialLoader.cs): on Modstoke the mod is not registered at all.
+    protected override void OnPreSupportModule() => OfficialLoader.Check("Bring the Printer");
+
     static readonly System.Collections.Generic.HashSet<string> Seen = new();
     bool _setup;
 
@@ -19,10 +22,15 @@ public class BringThePrinter : SonsMod, ICustomSaveable<Printers.Data>, IOnGameA
     public Printers.Data Save() => Printers.Save();
     public void Load(Printers.Data obj) => Printers.Load(obj);
 
-    protected override void OnSdkInitialized() => Setup();
+    protected override void OnSdkInitialized()
+    {
+        if (OfficialLoader.Missing) return;
+        Setup();
+    }
 
     public void OnBeforeLoadSave()
     {
+        if (OfficialLoader.Missing) return;
         Setup();
         Printers.RegisterItems();
     }
@@ -41,10 +49,15 @@ public class BringThePrinter : SonsMod, ICustomSaveable<Printers.Data>, IOnGameA
 
     public BringThePrinter() => HarmonyPatchAll = true;
 
-    public void OnGameActivated() => Printers.Activate();
+    public void OnGameActivated()
+    {
+        if (OfficialLoader.Missing) return;
+        Printers.Activate();
+    }
 
     protected override void OnGameStart()
     {
+        if (OfficialLoader.Missing) return;
         Setup();
         Printers.Init();
     }
