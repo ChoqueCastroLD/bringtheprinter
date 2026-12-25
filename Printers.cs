@@ -280,7 +280,7 @@ public static class Printers
     public static List<Station> Stations { get; } = new();
     public static List<Built> Rebuilt { get; } = new();
     public static List<(int Id, GameObject Go)> Drops { get; } = new();
-    static readonly List<UnityEngine.Events.UnityEventBase> Pinned = new();
+    static readonly List<Il2CppSystem.Object> Pinned = new();
     static readonly Dictionary<IntPtr, List<Component>> Hidden = new();
     static Station _template;
     static GameObject _printerPrefab, _laptopPrefab;
@@ -564,8 +564,12 @@ public static class Printers
         model.transform.localScale = Vector3.one * scale;
         new ItemTools.ItemBuilder(model, ItemDatabaseManager.ItemById(id)).AddInventoryItem(position);
         Object.Destroy(model);
+        // (The SDK's stand-in for the game's component is made without telling the memory keeper what it refers to: whatever
+        // isn't held here is thrown away, and the next clean-up on the way to the title screen could end the game.)
         foreach (var r in ItemTools.GetInventoryLayoutItemGroup(id).GetComponentsInChildren<Endnight.Rendering.AssetReferenceRenderable>(true))
         {
+            Pinned.Add(r._addedMeshColliders = new Il2CppSystem.Collections.Generic.List<MeshCollider>());
+            Pinned.Add(r._swappedMaterialsCache = new Il2CppSystem.Collections.Generic.Dictionary<Material, Material>());
             Pinned.Add(r.__onRenderableLoaded_k__BackingField = new UnityEngine.Events.UnityEvent<Transform>());
             Pinned.Add(r.__onRenderableUnloaded_k__BackingField = new UnityEngine.Events.UnityEvent());
         }
