@@ -44,7 +44,8 @@ public class BringThePrinter : SonsMod, ICustomSaveable<Printers.Data>, IOnGameA
         RedLoader.GlobalEvents.OnUpdate.Subscribe(Tick);
         SonsSdk.Networking.Packets.Register(Printers.Net);
         SonsSdk.Networking.Packets.Register(Printers.Switcher);
-        SdkEvents.OnSonsSceneInitialized.Subscribe(s => { if (s == ESonsScene.Title) Printers.Clear(); });
+        // (A new game or a save picked on the death screen goes straight to the loading scene, never by the title.)
+        SdkEvents.OnSonsSceneInitialized.Subscribe(s => { if (s != ESonsScene.Game) Printers.Clear(); });
     }
 
     public BringThePrinter() => HarmonyPatchAll = true;
