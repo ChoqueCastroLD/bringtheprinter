@@ -28,6 +28,10 @@ public static class Blueprint
         public int Added;
     }
 
+#if DEBUG
+    static int _testNull = int.TryParse(System.Environment.GetEnvironmentVariable("BTP_TEST_NULLTEMPLATE"), out var n) ? n : 0;
+#endif
+
     public static bool IsOurs(StructureRecipe recipe) => recipe && (recipe._id == PrinterRecipeId || recipe._id == LaptopRecipeId);
 
     public static StructureRecipe Recipe(int id) => CustomBlueprintManager.GetProcessedRecipes().First(r => r._id == id);
@@ -46,18 +50,27 @@ public static class Blueprint
         return field.GetValue(null) is StructureCraftingNode made && made;
     }
 
-    public static void Register(Transform printer, Transform laptop)
+    /// <summary>False when the SDK's template is not there (asked again later).</summary>
+    public static bool Register(Transform printer, Transform laptop)
     {
-        if (_printer == null)
+        if (_laptop == null)
         {
-            _printer = Registration(printer, PrinterRecipeId, "3DPrinterRecipe", PrinterIngredients);
+            // (both or neither: a registration that threw halfway is finished on the next try)
+            _printer ??= Registration(printer, PrinterRecipeId, "3DPrinterRecipe", PrinterIngredients);
             _laptop = Registration(laptop, LaptopRecipeId, "3DPrinterLaptopRecipe", Printers.LaptopId);
             CustomBlueprintManager.OnCraftingNodeCreated.Subscribe(OnNodeCreated);
             _page = AssetLoaders.LoadTextureFromAssembly(typeof(Blueprint).Assembly, "Resources.BookPage.png");
             _page.hideFlags = HideFlags.HideAndDontSave;
         }
 
+        // (Checked right before each: the template is what the SDK copies, and it was found missing at this point.)
+        if (!Ready()) return false;
+#if DEBUG
+        // Test only: BTP_TEST_NULLTEMPLATE=n empties the SDK's template here for the first n tries, as found on players' PCs.
+        if (_testNull-- > 0) typeof(CustomBlueprintManager).GetField("_craftingNodePrefab", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)?.SetValue(null, null);
+#endif
         CustomBlueprintManager.SetupObjectAsCraftingNode(_printer);
+        if (!Ready()) return false;
         CustomBlueprintManager.SetupObjectAsCraftingNode(_laptop);
         StructureCraftingSystem.TryGetInstance(out var system);
         system._recipeDatabase.TryGetRecipeById(LegLampRecipeId, out var lamp);
@@ -85,6 +98,22 @@ public static class Blueprint
         }
         foreach (var (recipe, name) in new[] { (printerRecipe, "3D Printer"), (laptopRecipe, "Printer Laptop") })
             if (!string.IsNullOrEmpty(recipe._localizationId)) LocalizationTools.ItemsTable.AddEntry(recipe._localizationId, name);
+        return true;
+    }
+
+    // A registration that throws leaves the SDK's copy of our model at the world origin, in the open scene.
+    public static void DropLeftovers()
+    {
+        var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+        if (!scene.IsValid()) return;
+        var dropped = 0;
+        foreach (var go in scene.GetRootGameObjects())
+            if (go && (go.name == $"BringThePrinter{PrinterRecipeId}(Clone)" || go.name == $"BringThePrinter{LaptopRecipeId}(Clone)"))
+            {
+                Object.Destroy(go);
+                dropped++;
+            }
+        if (dropped > 0) RLog.Msg($"[BringThePrinter] removed {dropped} leftover model(s) of the failed registration");
     }
 
     static ScrewStructureRegistration Registration(Transform source, int id, string name, params int[] ingredients)

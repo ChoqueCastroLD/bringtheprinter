@@ -323,6 +323,8 @@ public static class Printers
         KnownPrinters.Clear();
         KnownLaptops.Clear();
         _template = null;
+        _blueprintsAt = -1;
+        _blueprintsOk = _restoreLater = false;
         _sent = null;
         _remote = null;
         _models = false;
@@ -336,7 +338,7 @@ public static class Printers
         foreach (var b in Rebuilt.Where(b => b.Structure)) Where(b.Placed, b.Structure.transform);
         foreach (var b in Rebuilt.Where(b => b.Printer)) Store(b);
         Drops.RemoveAll(d => !d.Go || !d.Go.activeInHierarchy);
-        State.Blueprints = Blueprint.Save();
+        if (!_restoreLater) State.Blueprints = Blueprint.Save();
         State.Drops = Drops.Select(d => new Drop { Id = d.Id, X = d.Go.transform.position.x, Y = d.Go.transform.position.y, Z = d.Go.transform.position.z }).ToList();
         // The SDK also writes mod data into each player's own save: a client's view of the host's world must not travel.
         return BoltNetwork.isClient ? new Data() : State;
@@ -412,9 +414,52 @@ public static class Printers
         RegisterItems();
         Pickup(PartsId, PartsPickup, _template.Printer.transform, 0.5f);
         Pickup(LaptopId, LaptopPickup, _template.Laptop.transform, 1f);
-        Blueprint.Register(_printerPrefab.transform, _laptopPrefab.transform);
         foreach (var s in Stations) Setup(s);
-        RLog.Msg("Bring the Printer blueprints registered");
+        _blueprintTries = 0;
+        Blueprints();
+    }
+
+    // The blueprints are made from the SDK's crafting-node template. On a few PCs (crash reports SML-RUFT-D2G2,
+    // SML-A7FX-2W49: other mods' blueprints failed the same way there) it was missing when the world loaded and the
+    // registration threw: the printer could not be built all session, and the bunker printers were never set up either.
+    // Now the printers come up first, and the blueprints are tried again every 2 seconds (15 times at most).
+    static float _blueprintsAt = -1;
+    static int _blueprintTries;
+    // (Saved blueprints and missing printers are made from the blueprints: until those are in, they wait, and a save
+    // in the meantime keeps the saved blueprints as they were.)
+    static bool _blueprintsOk, _restoreLater;
+
+    static void Blueprints()
+    {
+        _blueprintsAt = -1;
+        string why;
+        try
+        {
+            if (Blueprint.Register(_printerPrefab.transform, _laptopPrefab.transform))
+            {
+                RLog.Msg(_blueprintTries == 0 ? "Bring the Printer blueprints registered" : $"Bring the Printer blueprints registered (try {_blueprintTries + 1})");
+                _blueprintsOk = true;
+                if (_restoreLater)
+                {
+                    _restoreLater = false;
+                    RestoreAll();
+                }
+                return;
+            }
+            why = "the blueprint template is not there yet";
+        }
+        catch (Exception e)
+        {
+            why = e.Message.Split('\n')[0].Trim();
+            Blueprint.DropLeftovers();
+        }
+        if (++_blueprintTries >= 15)
+        {
+            RLog.Error("[BringThePrinter] the 3D printer blueprints could not be registered this session: " + why);
+            return;
+        }
+        if (_blueprintTries == 1) RLog.Warning("[BringThePrinter] 3D printer blueprints not registered yet (" + why + "), trying again in 2 s");
+        _blueprintsAt = Time.time + 2;
     }
 
     static void Remember(IEnumerable<Resin3dPrinter> printers)
@@ -697,6 +742,16 @@ public static class Printers
         foreach (var d in Drops.Where(d => d.Go)) Destroy(d.Go);
         Drops.Clear();
         foreach (var d in State.Drops) SpawnPickup(d.Id, new Vector3(d.X, d.Y, d.Z));
+        if (!_blueprintsOk)
+        {
+            _restoreLater = true;
+            return;
+        }
+        RestoreAll();
+    }
+
+    static void RestoreAll()
+    {
         Blueprint.Restore(State.Blueprints);
         RestoreBuilt().RunCoro();
     }
@@ -714,6 +769,7 @@ public static class Printers
             if (s) free.Remove(s);
             else missing.Add(p);
         }
+        var made = 0;
         foreach (var p in missing)
         {
             // Not where it was written down: a raft carried it off (saves before 1.4.15 kept where it was built). The
@@ -726,7 +782,9 @@ public static class Printers
                 continue;
             }
             Spawn(Blueprint.Recipe(p.Recipe)._builtPrefab, new Vector3(p.X, p.Y, p.Z), Quaternion.Euler(0, p.Yaw, 0));
+            made++;
         }
+        if (made > 0) RLog.Msg($"[BringThePrinter] {made} of {State.Printers.Count} rebuilt printers were not in the loaded world: put back");
         Fresh.Clear();
     }
 
@@ -973,6 +1031,7 @@ public static class Printers
     {
         // The blueprint system was not ready when the world started: the printers come up as soon as it is.
         if (_template == null && _retryAt > 0 && Time.time > _retryAt) { _retryAt = 0; Init(); }
+        if (_blueprintsAt >= 0 && _template != null && Time.time > _blueprintsAt) Blueprints();
         if (_template == null || !LocalPlayer.Transform && !LoaderEnvironment.IsDedicatedServer) return;
         Update();
         if (LocalPlayer.Transform && LocalPlayer.IsInWorld && (_near || _grabbed || _shown != null)) Focus();
@@ -1214,7 +1273,13 @@ public static class Printers
     {
         static void Prefix(PrefabId id)
         {
-            if (_template != null || id.Value < Blueprint.PrinterRecipeId - 1 || id.Value > LaptopPickup) return;
+            if (id.Value < Blueprint.PrinterRecipeId - 1 || id.Value > LaptopPickup) return;
+            // (Bolt needs our blueprints right now: a guest joining sees placed ones. Still waiting for them: try now.)
+            if (_template != null)
+            {
+                if (_blueprintsAt >= 0) try { Blueprints(); } catch (Exception e) { RLog.Error(e); }
+                return;
+            }
             try { Activate(); }
             catch (Exception e) { RLog.Error(e); }
         }
